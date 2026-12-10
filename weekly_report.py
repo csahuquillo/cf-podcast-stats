@@ -43,9 +43,6 @@ def _handle_cli_args():
     return False
 
 
-if _handle_cli_args():
-    sys.exit(0)
-
 # ─────────────────────────── config (env vars) ───────────────────────────
 def _load_dotenv():
     """Load KEY=VALUE lines from a .env file next to this script or at CFPS_ENV."""
@@ -246,13 +243,14 @@ def fetch_edge_aggregates(cutoff):
     if not 1 <= WINDOW_DAYS <= 31:
         raise RuntimeError("CFPS_WINDOW_DAYS must be between 1 and 31 for Cloudflare edge analytics")
 
-    query = """query PodcastMP3Requests($zoneTag: String!, $filter: ZoneHttpRequestsAdaptiveGroupsFilter_InputObject!) {
+    group_limit = 10000
+    query = """query PodcastMP3Requests($zoneTag: String!, $limit: Int!, $filter: ZoneHttpRequestsAdaptiveGroupsFilter_InputObject!) {
       viewer {
         zones(filter: {zoneTag: $zoneTag}) {
-          requests: httpRequestsAdaptiveGroups(limit: 10000, filter: $filter) {
+          requests: httpRequestsAdaptiveGroups(limit: $limit, filter: $filter) {
             count
             avg { sampleInterval }
-            dimensions { clientRequestPath }
+            dimensions { clientRequestPath cacheStatus edgeResponseStatus }
           }
         }
       }
@@ -261,6 +259,7 @@ def fetch_edge_aggregates(cutoff):
         "query": query,
         "variables": {
             "zoneTag": CF_ZONE_TAG,
+            "limit": group_limit,
             "filter": {
                 "datetime_geq": cutoff.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
                 "datetime_lt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
@@ -283,12 +282,16 @@ def fetch_edge_aggregates(cutoff):
         groups = zones[0]["requests"]
     except (KeyError, TypeError, IndexError, ValueError):
         raise RuntimeError("Cloudflare GraphQL returned an unexpected analytics result") from None
+    if len(groups) >= group_limit:
+        raise RuntimeError("Cloudflare returned the maximum number of analytics groups; shorten the report window")
 
     per_episode = Counter()
-    total = 0
+    cache_statuses = Counter()
+    partial_requests = 0
     sample_intervals = []
     for group in groups:
-        path = str((group.get("dimensions") or {}).get("clientRequestPath") or "")
+        dimensions = group.get("dimensions") or {}
+        path = str(dimensions.get("clientRequestPath") or "")
         match = re.search(EPISODE_RE, path.split("?", 1)[0])
         if not match:
             continue
@@ -296,11 +299,14 @@ def fetch_edge_aggregates(cutoff):
         if count <= 0:
             continue
         per_episode[match.group(1)] += count
-        total += count
+        cache_status = (dimensions.get("cacheStatus") or "sin estado").upper()
+        cache_statuses[cache_status] += count
+        if dimensions.get("edgeResponseStatus") == 206:
+            partial_requests += count
         interval = (group.get("avg") or {}).get("sampleInterval")
         if interval:
             sample_intervals.append(float(interval))
-    return per_episode, total, max(sample_intervals, default=1.0)
+    return per_episode, cache_statuses, partial_requests, max(sample_intervals, default=1.0)
 
 
 BOT = "Bots / crawlers"
@@ -540,7 +546,7 @@ def build_r2_html(per_episode, total_requests, cutoff, titles):
 </table></td></tr></table></body></html>"""
 
 
-def build_edge_html(per_episode, total_requests, sample_interval, cutoff, titles):
+def build_edge_html(per_episode, cache_statuses, partial_requests, sample_interval, cutoff, titles):
     """Render request counts measured at Cloudflare's edge, including cache hits."""
     end = datetime.now(timezone.utc)
     win = f'{cutoff.strftime("%d %b %Y")} → {end.strftime("%d %b %Y")}'
@@ -574,8 +580,10 @@ def build_edge_html(per_episode, total_requests, sample_interval, cutoff, titles
     <div style="color:#fff;font-size:24px;font-weight:800;margin-top:4px;">Resumen semanal de peticiones</div>
     <div style="color:#8a93a6;font-size:13px;margin-top:4px;">{win} · Cloudflare edge ({escape(PODCAST_HOST)})</div></td></tr>
   <tr><td style="padding:14px 20px 0;"><table width="100%"><tr>
-    {kpi(f"{total_requests:,.0f}", "Peticiones GET MP3 en el edge")}
+    {kpi(f"{sum(cache_statuses.values()):,.0f}", "Peticiones GET MP3 en el edge")}
+    {kpi(f"{cache_statuses['HIT']:,.0f}", "Aciertos de caché (HIT)")}
     {kpi(len(per_episode), "Episodios solicitados")}</tr></table></td></tr>
+  {edge_breakdown_html(cache_statuses, partial_requests)}
   <tr><td style="padding:14px 30px 6px;"><div style="font-size:15px;font-weight:800;color:#0f1729;margin-bottom:6px;">🎙️ Peticiones por episodio</div>
     <table width="100%" cellpadding="0" cellspacing="0">{rows}</table></td></tr>
   <tr><td style="padding:16px 30px;"><div style="background:#fff8e8;border-left:3px solid #e9a23b;border-radius:8px;padding:12px 16px;font-size:13px;color:#5c4b2f;">
@@ -587,8 +595,15 @@ def build_edge_html(per_episode, total_requests, sample_interval, cutoff, titles
 </table></td></tr></table></body></html>"""
 
 
-def build_combined_html(r2_counts, r2_total, edge_counts, edge_total,
-                        sample_interval, cutoff, titles):
+def edge_breakdown_html(cache_statuses, partial_requests):
+    states = " · ".join(f"{escape(status)} {count:,.0f}" for status, count in cache_statuses.most_common())
+    return (f'<tr><td style="padding:8px 30px;font-size:13px;color:#42516d;">'
+            f'<strong>Estado de caché</strong> · {states or "Sin peticiones"}<br>'
+            f'<strong>Respuestas parciales HTTP 206</strong> · {partial_requests:,.0f}</td></tr>')
+
+
+def build_combined_html(r2_counts, r2_total, edge_counts, cache_statuses,
+                        partial_requests, sample_interval, cutoff, titles):
     """Compare requests at Cloudflare's edge and requests observed at the R2 origin."""
     end = datetime.now(timezone.utc)
     win = f'{cutoff.strftime("%d %b %Y")} → {end.strftime("%d %b %Y")}'
@@ -619,8 +634,10 @@ def build_combined_html(r2_counts, r2_total, edge_counts, edge_total,
     <div style="color:#fff;font-size:24px;font-weight:800;margin-top:4px;">Resumen semanal de peticiones</div>
     <div style="color:#8a93a6;font-size:13px;margin-top:4px;">{win} · {escape(PODCAST_HOST)}</div></td></tr>
   <tr><td style="padding:14px 20px 0;"><table width="100%"><tr>
-    {kpi(edge_total, "GET MP3 recibidos por Cloudflare")}
+    {kpi(sum(cache_statuses.values()), "GET MP3 recibidos por Cloudflare")}
+    {kpi(cache_statuses["HIT"], "Aciertos de caché (HIT)")}
     {kpi(r2_total, "GET MP3 observados en R2")}</tr></table></td></tr>
+  {edge_breakdown_html(cache_statuses, partial_requests)}
   <tr><td style="padding:14px 30px 6px;"><div style="font-size:15px;font-weight:800;color:#0f1729;margin-bottom:6px;">🎙️ Peticiones por episodio</div>
     <table width="100%" cellpadding="0" cellspacing="0"><thead><tr>
       <th align="left" style="padding:7px 6px;border-bottom:1px solid #e5e9f0;">Episodio</th>
@@ -659,6 +676,8 @@ def send_email(html, subject):
 
 
 def main():
+    if _handle_cli_args():
+        return
     test = "--test" in sys.argv
     dry_run = "--dry-run" in sys.argv
     if SOURCE not in ("cloudfront", "r2", "edge", "combined"):
@@ -674,13 +693,14 @@ def main():
         per_episode, total_requests = fetch_r2_aggregates(cutoff)
         html = build_r2_html(per_episode, total_requests, cutoff, episode_titles())
     elif SOURCE == "edge":
-        per_episode, total_requests, sample_interval = fetch_edge_aggregates(cutoff)
-        html = build_edge_html(per_episode, total_requests, sample_interval, cutoff, episode_titles())
+        per_episode, cache_statuses, partial_requests, sample_interval = fetch_edge_aggregates(cutoff)
+        html = build_edge_html(per_episode, cache_statuses, partial_requests,
+                               sample_interval, cutoff, episode_titles())
     elif SOURCE == "combined":
         r2_counts, r2_total = fetch_r2_aggregates(cutoff)
-        edge_counts, edge_total, sample_interval = fetch_edge_aggregates(cutoff)
-        html = build_combined_html(r2_counts, r2_total, edge_counts, edge_total,
-                                   sample_interval, cutoff, episode_titles())
+        per_episode, cache_statuses, partial_requests, sample_interval = fetch_edge_aggregates(cutoff)
+        html = build_combined_html(r2_counts, r2_total, per_episode, cache_statuses,
+                                   partial_requests, sample_interval, cutoff, episode_titles())
     else:
         log(f"[logs] {sync_logs(cutoff)} files in range")
         dls, total_req, excluded = parse(cutoff)
@@ -700,15 +720,17 @@ def main():
         for f in glob.glob(str(LOGDIR / "*.gz")):
             if (time.time() - os.path.getmtime(f)) > WINDOW_DAYS * 86400 + 172800:
                 os.remove(f)
-    subj = f"📊 {BRAND} — {'[TEST] ' if test else ''}weekly download report · {datetime.now().strftime('%d %b %Y')}"
+    report_name = "informe semanal de peticiones MP3" if SOURCE in ("edge", "combined") else "weekly download report"
+    subj = f"📊 {BRAND} — {'[TEST] ' if test else ''}{report_name} · {datetime.now().strftime('%d %b %Y')}"
     if dry_run:
         if SOURCE == "r2":
             log(f"[dry-run] R2 MP3 GET requests={total_requests}, episode paths={len(per_episode)}")
-        elif SOURCE == "edge":
-            log(f"[dry-run] Cloudflare edge MP3 GET requests={total_requests}, episode paths={len(per_episode)}, sample interval={sample_interval:g}")
         else:
-            log(f"[dry-run] Cloudflare edge MP3 GET requests={edge_total}, episode paths={len(edge_counts)}, sample interval={sample_interval:g}")
-            log(f"[dry-run] R2 MP3 GET requests={r2_total}, episode paths={len(r2_counts)}")
+            log(f"[dry-run] Cloudflare edge MP3 GET requests={sum(cache_statuses.values())}, "
+                f"cache HIT={cache_statuses['HIT']}, HTTP 206={partial_requests}, "
+                f"episode paths={len(per_episode)}, sample interval={sample_interval:g}")
+            if SOURCE == "combined":
+                log(f"[dry-run] R2 MP3 GET requests={r2_total}, episode paths={len(r2_counts)}")
         log(f"[dry-run] informe {SOURCE} renderizado; no se envió correo ni se escribieron archivos")
         return
     send_email(html, subj)
