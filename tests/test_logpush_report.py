@@ -49,7 +49,31 @@ class LogpushReportTests(unittest.TestCase):
         self.assertEqual(report.audience, 1)
         self.assertEqual(report.countries, {"ES": 2})
         self.assertEqual(report.excluded, 2)
+        self.assertEqual(report.below_threshold, 1)
         self.assertEqual(report.missing_metadata, 1)
+        self.assertEqual(report.request_apps, {"App": 5, "bot": 1, "Prueba técnica": 1})
+        self.assertEqual(report.request_countries, {"ES": 7})
+
+    def test_report_explains_why_requests_did_not_qualify(self):
+        import weekly_report
+
+        end = START + timedelta(hours=5)
+        records = [
+            request("curl", 1, ClientRequestUserAgent="curl/8"),
+            request("range-check", 2, EdgeResponseBodyBytes=2),
+        ]
+        report = logpush_report.summarize(
+            records, START, end, "podcast.example.com", r"/([^/]+?)\.mp3",
+            {"example": 1000}, weekly_report.ua_family, weekly_report.BOT, set(),
+        )
+        self.assertEqual(report.probes, 1)
+        self.assertEqual(report.excluded, 1)
+        self.assertFalse(report.downloads)
+        html = weekly_report.build_logpush_html(report, START, end, {"example": "Título <ejemplo>"}, START)
+        self.assertIn("Sin descargas medibles en el periodo.", html)
+        self.assertIn("1 con respuestas de hasta dos bytes", html)
+        self.assertIn("Bots y rastreadores", html)
+        self.assertIn("Título &lt;ejemplo&gt;", html)
 
     def test_reads_gzip_and_identity_responses_across_r2_pages(self):
         row = {"test": 1}

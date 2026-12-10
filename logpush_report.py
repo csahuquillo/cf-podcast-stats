@@ -26,8 +26,12 @@ class Report:
     audience: int = 0
     apps: Counter = field(default_factory=Counter)
     countries: Counter = field(default_factory=Counter)
+    request_apps: Counter = field(default_factory=Counter)
+    request_countries: Counter = field(default_factory=Counter)
     days: Counter = field(default_factory=Counter)
     excluded: int = 0
+    probes: int = 0
+    below_threshold: int = 0
     missing_metadata: int = 0
     first_request: Optional[datetime] = None
     last_request: Optional[datetime] = None
@@ -146,24 +150,36 @@ def summarize(records, cutoff, end, host, episode_regex, thresholds, ua_family, 
         report.last_request = max(report.last_request or timestamp, timestamp)
         agent = row.get("ClientRequestUserAgent") or ""
         ip = row.get("ClientIP") or ""
-        app = ua_family(agent)
-        if not ip or not agent or ip in exclude_ips or app == bot or agent.startswith("cf-podcast-stats/"):
+        app = ua_family(agent) if agent else "Sin agente"
+        is_health_check = agent.startswith("cf-podcast-stats/")
+        if is_health_check:
+            app = "Prueba técnica"
+        country = (row.get("ClientCountry") or "").upper()
+        if not re.fullmatch(r"[A-Z]{2}", country) or country == "XX":
+            country = "??"
+        report.request_apps[app] += 1
+        report.request_countries[country] += 1
+        if not ip or not agent or ip in exclude_ips or app == bot or is_health_check:
             report.excluded += 1
-            continue
-        threshold = thresholds.get(episode)
-        if threshold is None:
-            report.missing_metadata += 1
-            continue
-        if row.get("EdgeResponseBodyBytes", 0) < threshold:
             continue
         try:
             address = ipaddress.ip_address(ip)
         except ValueError:
             report.excluded += 1
             continue
+        body_bytes = row.get("EdgeResponseBodyBytes") or 0
+        if body_bytes <= 2:
+            report.probes += 1
+            continue
+        threshold = thresholds.get(episode)
+        if threshold is None:
+            report.missing_metadata += 1
+            continue
+        if body_bytes < threshold:
+            report.below_threshold += 1
+            continue
         key = address.packed[:8] if address.version == 6 else address.packed
         identity = hashlib.blake2b(key + agent.encode(), key=salt, digest_size=16).digest()
-        country = (row.get("ClientCountry") or "??").upper()
         candidates.append((timestamp, episode, identity, app, country))
 
     audience = set()

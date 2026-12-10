@@ -691,60 +691,111 @@ def build_combined_html(r2_counts, r2_total, edge_counts, cache_statuses,
 
 
 def build_logpush_html(report, cutoff, end, titles, started):
+    def number(value):
+        return f"{value:,}".replace(",", ".")
+
     def episode_title(episode):
-        return titles.get(episode) or episode.replace("-", " ").capitalize()
+        return titles.get(episode) or episode.replace("-", " ").strip().capitalize()
 
-    def table(headers, rows):
-        headings = "".join(f'<th style="padding:8px;text-align:left;">{escape(title)}</th>' for title in headers)
-        cells = "".join(
-            '<tr>' + "".join(f'<td style="padding:8px;border-top:1px solid #e5e9f0;">{escape(str(value))}</td>'
-                             for value in row) + "</tr>" for row in rows
-        )
-        return f'<table width="100%" cellspacing="0"><thead><tr>{headings}</tr></thead><tbody>{cells}</tbody></table>'
+    def kpi(value, label):
+        return (f'<td width="25%" align="center" valign="top" style="padding:12px 4px;">'
+                f'<div style="font-size:28px;font-weight:800;color:#0f1729;">{value}</div>'
+                f'<div style="font-size:11px;color:#546277;text-transform:uppercase;letter-spacing:.3px;">'
+                f'{label}</div></td>')
 
-    first = report.first_request.strftime("%d/%m/%Y %H:%M UTC") if report.first_request else "sin registros"
-    last = report.last_request.strftime("%d/%m/%Y %H:%M UTC") if report.last_request else "sin registros"
-    coverage = (f'La captura empezó el {started:%d/%m/%Y %H:%M UTC}. Esta semana tiene cobertura parcial.'
-                if started > cutoff else "")
-    episode_rows = (
-        (episode_title(episode), f"{requests:,}", f"{report.downloads[episode]:,}")
-        for episode, requests in report.episodes.most_common(25)
+    def ranked_rows(counter, color, label, qualified, limit):
+        maximum = max(counter.values(), default=1)
+        rows = []
+        for key, count in counter.most_common(limit):
+            estimate = (f'<br><span style="font-size:10px;color:#546277;">'
+                        f'{number(qualified[key])} estim.</span>' if qualified[key] else "")
+            rows.append(
+                f'<tr><td style="padding:7px 4px;font-size:13px;">{escape(label(key))}</td>'
+                f'<td width="27%" style="padding:7px 4px;">{_bar(100 * count / maximum, color)}</td>'
+                f'<td align="right" style="padding:7px 4px;font-weight:700;">{number(count)}{estimate}</td></tr>'
+            )
+        return "".join(rows)
+
+    downloads = sum(report.downloads.values())
+    episodes = ranked_rows(report.episodes, "#39d353", episode_title, report.downloads, 10)
+    countries = ranked_rows(report.request_countries, "#4b8bff",
+                            lambda code: "Sin identificar" if code == "??" else code,
+                            report.countries, 8)
+    app_labels = {BOT: "Bots y rastreadores", "Web browser": "Navegador web", "Other": "Otras apps"}
+    apps = ranked_rows(report.request_apps, "#a06bff", lambda app: app_labels.get(app, app), report.apps, 9)
+    maximum = max(report.days.values(), default=1)
+    daily_bars = "".join(
+        f'<td valign="bottom" align="center" style="padding:0 3px;">'
+        f'<div style="margin:0 auto;width:22px;height:{max(4, round(68 * count / maximum))}px;'
+        f'background:#39d353;border-radius:3px 3px 0 0;"></div>'
+        f'<div style="font-size:11px;color:#546277;">{day:%d/%m}</div>'
+        f'<strong style="font-size:12px;">{number(count)}</strong></td>'
+        for day, count in sorted(report.days.items())
     )
-    days = ((day.strftime("%d/%m/%Y"), f"{count:,}") for day, count in sorted(report.days.items()))
-    apps = ((app, f"{count:,}") for app, count in report.apps.most_common(10))
-    countries = ((country, f"{count:,}") for country, count in report.countries.most_common(10))
-    overview = f"""<tr><td style="padding:22px 24px;">
-    <strong>{sum(report.episodes.values()):,}</strong> peticiones MP3 ·
-    <strong>{report.cache["HIT"]:,}</strong> aciertos de caché ·
-    <strong>{sum(report.downloads.values()):,}</strong> descargas estimadas<br>
-    <strong>{report.audience:,}</strong> combinaciones distintas de IP y agente de usuario entre las descargas estimadas</td></tr>"""
-    return f"""<!DOCTYPE html><html lang="es"><meta charset="utf-8">
-<body style="margin:0;background:#f4f6fa;font:15px Arial,sans-serif;color:#1a2540;">
+    coverage = (f'Desde el {started:%d/%m/%Y a las %H:%M} UTC · Periodo parcial' if started > cutoff
+                else f'{cutoff:%d/%m/%Y} – {end:%d/%m/%Y} · UTC')
+    batch_period = (f'Registros del {report.first_request:%d/%m %H:%M} al '
+                    f'{report.last_request:%d/%m %H:%M} UTC.' if report.first_request and report.last_request else "")
+    estimate_note = ("Sin descargas medibles en el periodo." if not downloads else
+                     f'{number(report.audience)} combinaciones distintas de IP y agente entre las descargas estimadas.')
+    filters = [
+        (report.excluded, "excluidas por bots, filtros técnicos o falta de identificación"),
+        (report.probes, "con respuestas de hasta dos bytes"),
+        (report.below_threshold, "con respuestas por debajo del umbral de audio"),
+        (report.missing_metadata, "sin tamaño o duración en el RSS"),
+    ]
+    excluded = " · ".join(f"{number(count)} {label}" for count, label in filters if count)
+    filter_note = f'<p style="margin:8px 0 0;">{excluded}.</p>' if excluded else ""
+
+    return f"""<!DOCTYPE html><html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"></head>
+<body style="margin:0;background:#f4f6fa;font-family:-apple-system,Segoe UI,Roboto,Arial,sans-serif;color:#1a2540;">
 <table width="100%" cellpadding="0" cellspacing="0"><tr><td align="center" style="padding:22px 10px;">
-<table width="100%" style="max-width:680px;background:#fff;border-radius:12px;" cellspacing="0">
-<tr><td style="padding:24px;background:#0f1729;color:#fff;">
-  <div style="font-size:13px;color:#8ce596;">{escape(BRAND)}</div>
-  <h1 style="font-size:24px;margin:6px 0;">Informe semanal del podcast</h1>
-  <div>{cutoff:%d/%m/%Y %H:%M} a {end:%d/%m/%Y %H:%M} UTC</div></td></tr>
-{overview}
-{edge_breakdown_html(report.cache, report.partial)}
-<tr><td style="padding:8px 24px;"><h2 style="font-size:16px;">Episodios</h2>
-{table(("Episodio", "Peticiones", "Descargas estimadas"), episode_rows)}</td></tr>
-<tr><td style="padding:8px 24px;"><h2 style="font-size:16px;">Actividad diaria</h2>
-{table(("Día UTC", "Peticiones"), days)}</td></tr>
-<tr><td style="padding:8px 24px;"><h2 style="font-size:16px;">Descargas estimadas por app y país</h2>
-{table(("App", "Descargas estimadas"), apps)}
-{table(("País", "Descargas estimadas"), countries)}</td></tr>
-<tr><td style="padding:18px 24px;font-size:13px;color:#42516d;">
-  <p>{coverage} Registros recibidos entre {first} y {last}. Los últimos minutos pueden llegar con retraso.</p>
-  <p>Cloudflare exporta sin muestreo los GET de MP3 con respuesta 200 o 206. Una descarga estimada exige
-  al menos una respuesta con el equivalente aproximado a 60 segundos de audio, calculado a partir del
-  tamaño y la duración del RSS. Se cuenta una entrega por episodio, IP y agente de usuario cada 24 horas.
-  Los rangos cortos no se suman. Un oyente puede usar varias IP o apps, y varios oyentes pueden compartirlas.
-  Las descargas estimadas miden entrega de audio y no confirman su reproducción.</p>
-  <p>{report.excluded:,} peticiones excluidas de la estimación por identificación ausente, bots o filtros técnicos.
-  {report.missing_metadata:,} sin tamaño o duración disponible.</p>
-</td></tr></table></td></tr></table></body></html>"""
+<table width="100%" cellpadding="0" cellspacing="0" style="max-width:660px;background:#fff;border-radius:14px;overflow:hidden;">
+  <tr><td style="background:#0f1729;padding:26px 26px;">
+    <div style="color:#39d353;font-size:13px;font-weight:800;letter-spacing:1px;">{escape(BRAND.upper())} · PODCAST</div>
+    <h1 style="color:#fff;font-size:24px;margin:5px 0;">Informe semanal del podcast</h1>
+    <div style="color:#b4bfd2;font-size:13px;">{coverage} · Cloudflare Logpush</div>
+  </td></tr>
+  <tr><td style="padding:10px 12px;"><table width="100%" cellpadding="0" cellspacing="0"><tr>
+    {kpi(number(sum(report.episodes.values())), "Peticiones MP3")}
+    {kpi(number(report.cache["HIT"]), "Desde caché (HIT)")}
+    {kpi(number(len(report.episodes)), "Episodios")}
+    {kpi(number(downloads) if downloads else "—", "Descargas estimadas")}
+  </tr></table></td></tr>
+  <tr><td style="padding:0 26px 8px;">
+    <div style="background:#f0f7ff;border-left:3px solid #4b8bff;border-radius:8px;padding:12px 14px;font-size:13px;line-height:1.55;">
+      <strong>{estimate_note}</strong><br>
+      Una app puede hacer varias peticiones al pedir un solo episodio. Cada una puede traer un fragmento del MP3.
+      La estimación exige cerca de un minuto de audio en una respuesta y agrupa las repeticiones del episodio en 24 horas.
+      {filter_note}
+    </div>
+  </td></tr>
+  <tr><td style="padding:16px 26px 6px;"><h2 style="font-size:16px;margin:0 0 8px;">Peticiones por día (UTC)</h2>
+    <table width="100%" cellpadding="0" cellspacing="0" style="height:100px;"><tr>{daily_bars}</tr></table>
+  </td></tr>
+  <tr><td style="padding:16px 26px 6px;"><h2 style="font-size:16px;margin:0 0 6px;">Episodios más solicitados</h2>
+    <table width="100%" cellpadding="0" cellspacing="0">{episodes}</table>
+  </td></tr>
+  <tr><td style="padding:16px 26px 8px;">
+    <table width="100%" cellpadding="0" cellspacing="0"><tr>
+      <td width="50%" valign="top" style="padding-right:10px;">
+        <h2 style="font-size:16px;margin:0 0 6px;">Peticiones por país</h2>
+        <table width="100%" cellpadding="0" cellspacing="0">{countries}</table></td>
+      <td width="50%" valign="top" style="padding-left:10px;">
+        <h2 style="font-size:16px;margin:0 0 6px;">Peticiones por app</h2>
+        <table width="100%" cellpadding="0" cellspacing="0">{apps}</table></td>
+    </tr></table>
+  </td></tr>
+  {edge_breakdown_html(report.cache, report.partial)}
+  <tr><td style="padding:8px 26px 24px;font-size:12px;line-height:1.5;color:#546277;">
+    {batch_period} Las gráficas cuentan peticiones, incluidas las comprobaciones y los bots.
+    «Estim.» indica descargas estimadas.
+    Los fragmentos cortos quedan fuera de la estimación porque pueden solaparse. El criterio usa tamaño y duración
+    del RSS y agrupa por episodio, IP y agente de usuario. La entrega de audio por sí sola no confirma su reproducción.
+    Cloudflare entrega los lotes con retraso y el informe incluye los que han llegado al ejecutarse.
+  </td></tr>
+</table></td></tr></table></body></html>"""
 
 
 # ─────────────────────────── email ───────────────────────────
