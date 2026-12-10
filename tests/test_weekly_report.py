@@ -95,14 +95,19 @@ class CloudflareEdgeReportTests(unittest.TestCase):
         report.PODCAST_HOST = "podcast.example.test"
         report.WINDOW_DAYS = 7
         response = {"data": {"viewer": {"zones": [{"requests": [
-            {"count": 5, "avg": {"sampleInterval": 1}, "dimensions": {"clientRequestPath": "/episodes/117-test.mp3"}},
-            {"count": 2, "avg": {"sampleInterval": 10}, "dimensions": {"clientRequestPath": "/episodes/118-test.mp3"}},
+            {"count": 4, "avg": {"sampleInterval": 1}, "dimensions": {
+                "clientRequestPath": "/episodes/117-test.mp3", "cacheStatus": "hit", "edgeResponseStatus": 206}},
+            {"count": 1, "avg": {"sampleInterval": 1}, "dimensions": {
+                "clientRequestPath": "/episodes/117-test.mp3", "cacheStatus": "miss", "edgeResponseStatus": 200}},
+            {"count": 2, "avg": {"sampleInterval": 10}, "dimensions": {
+                "clientRequestPath": "/episodes/118-test.mp3", "cacheStatus": "hit", "edgeResponseStatus": 200}},
         ]}]}}}
         cutoff = datetime.now(timezone.utc) - timedelta(days=7)
         with patch.object(report, "_cf_request", return_value=response) as request:
-            counts, total, sample_interval = report.fetch_edge_aggregates(cutoff)
+            counts, cache_statuses, partial_requests, sample_interval = report.fetch_edge_aggregates(cutoff)
         self.assertEqual(counts, Counter({"117-test": 5, "118-test": 2}))
-        self.assertEqual(total, 7)
+        self.assertEqual(cache_statuses, Counter({"HIT": 6, "MISS": 1}))
+        self.assertEqual(partial_requests, 4)
         self.assertEqual(sample_interval, 10)
         payload = request.call_args.args[1]
         self.assertEqual(payload["variables"]["filter"]["clientRequestHTTPHost"], "podcast.example.test")
@@ -116,7 +121,7 @@ class CloudflareEdgeReportTests(unittest.TestCase):
             state_dir = Path(parent) / "not-created"
             report.SOURCE = "edge"
             report.STATE_DIR = state_dir
-            with patch.object(report, "fetch_edge_aggregates", return_value=(Counter(), 0, 1)), \
+            with patch.object(report, "fetch_edge_aggregates", return_value=(Counter(), Counter(), 0, 1)), \
                  patch.object(report, "episode_titles", return_value={}), \
                  patch.object(report, "send_email") as send_email, \
                  patch.object(sys, "argv", ["weekly_report.py", "--dry-run"]):
@@ -127,9 +132,11 @@ class CloudflareEdgeReportTests(unittest.TestCase):
     def test_edge_report_discloses_request_and_sampling_limits(self):
         report.BRAND = "A <podcast>"
         report.PODCAST_HOST = "podcast.example.test"
-        html = report.build_edge_html(Counter({"117-test": 3}), 3, 10,
+        html = report.build_edge_html(Counter({"117-test": 3}), Counter({"HIT": 2, "MISS": 1}), 2, 10,
                                       datetime.now(timezone.utc) - timedelta(days=7), {})
         self.assertIn("Peticiones GET MP3 en el edge", html)
+        self.assertIn("HIT 2 · MISS 1", html)
+        self.assertIn("Respuestas parciales HTTP 206", html)
         self.assertIn("incluye respuestas desde la caché", html)
         self.assertIn("intervalo de muestreo máximo de 1:10", html)
         self.assertIn("A &lt;PODCAST&gt;", html)
@@ -142,11 +149,12 @@ class CombinedReportTests(unittest.TestCase):
         cutoff = datetime.now(timezone.utc) - timedelta(days=7)
         html = report.build_combined_html(
             Counter({"117-test": 3}), 3,
-            Counter({"117-test": 5, "118-test": 2}), 7,
-            10, cutoff, {"117-test": "Episode 117"},
+            Counter({"117-test": 5, "118-test": 2}), Counter({"HIT": 6, "MISS": 1}),
+            4, 10, cutoff, {"117-test": "Episode 117"},
         )
         self.assertIn("GET MP3 recibidos por Cloudflare", html)
         self.assertIn("GET MP3 observados en R2", html)
+        self.assertIn("HIT 6 · MISS 1", html)
         self.assertIn("Episode 117", html)
         self.assertIn("1:10", html)
         self.assertIn("No restes uno del otro", html)
@@ -159,7 +167,8 @@ class CombinedReportTests(unittest.TestCase):
             report.STATE_DIR = state_dir
             cutoff = datetime.now(timezone.utc) - timedelta(days=7)
             with patch.object(report, "fetch_r2_aggregates", return_value=(Counter({"117-test": 3}), 3)) as r2, \
-                 patch.object(report, "fetch_edge_aggregates", return_value=(Counter({"117-test": 5}), 5, 1)) as edge, \
+                 patch.object(report, "fetch_edge_aggregates",
+                              return_value=(Counter({"117-test": 5}), Counter({"HIT": 5}), 5, 1)) as edge, \
                  patch.object(report, "episode_titles", return_value={}), \
                  patch.object(report, "send_email") as send_email, \
                  patch.object(sys, "argv", ["weekly_report.py", "--dry-run"]):

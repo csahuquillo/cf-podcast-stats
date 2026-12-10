@@ -77,8 +77,9 @@ observed requests, not confirmed listens or a complete download record. Keep `CF
 at seven or fewer.
 
 The `edge` source counts public `GET` requests for `.mp3` paths on `CFPS_PODCAST_HOST` with status
-200 or 206, grouped by `clientRequestPath`. It includes responses served from Cloudflare cache, so
-it can count requests that never reached R2. It does not process IP addresses or user agents and
+200 or 206, grouped by episode path, cache status and HTTP status. The report shows the cache
+states that Cloudflare returned, including `HIT`, and the number of HTTP 206 partial responses.
+It does not process IP addresses or user agents and
 cannot deduplicate listeners or exclude bots. Cloudflare's adaptive analytics may report a
 `sampleInterval`; the email shows when sampling was reported. Use the exact podcast hostname and the
 Cloudflare zone ID in `CFPS_PODCAST_HOST` and `CFPS_CLOUDFLARE_ZONE_TAG`. The token must have
