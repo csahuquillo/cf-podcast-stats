@@ -1,0 +1,83 @@
+import gzip
+import io
+import json
+import unittest
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
+
+import logpush_report
+
+
+START = datetime(2026, 12, 10, tzinfo=timezone.utc)
+
+
+def request(ray, hour, **extra):
+    row = {
+        "RayID": ray, "EdgeStartTimestamp": (START + timedelta(hours=hour)).isoformat(),
+        "ClientRequestHost": "podcast.example.com", "ClientRequestSource": "eyeball",
+        "ClientRequestPath": "/episodes/example.mp3", "ClientRequestMethod": "GET",
+        "EdgeResponseStatus": 206, "EdgeResponseBodyBytes": 1024, "CacheCacheStatus": "hit",
+        "ClientIP": "2001:db8::1", "ClientRequestUserAgent": "Podcast client", "ClientCountry": "es",
+    }
+    return row | extra
+
+
+class LogpushReportTests(unittest.TestCase):
+    def test_counts_cache_and_deduplicates_24_hours_across_midnight(self):
+        first = request("first", 23)
+        records = [
+            request("later", 47),
+            request("repeat", 25, ClientIP="2001:db8::2"),
+            request("short", 26, CacheCacheStatus="miss", EdgeResponseBodyBytes=60),
+            request("probe", 27, ClientRequestUserAgent="cf-podcast-stats/1.0"),
+            request("bot", 28, ClientRequestUserAgent="KnownBot"),
+            request("unknown", 29, ClientRequestPath="/episodes/unknown.mp3"),
+            request("outside", 50),
+            request("head", 23, ClientRequestMethod="HEAD"),
+            first, first,
+        ]
+        report = logpush_report.summarize(
+            records, START, START + timedelta(hours=49), "podcast.example.com",
+            r"/([^/]+?)\.mp3", {"example": 1000},
+            lambda agent: "bot" if agent == "KnownBot" else "App", "bot", set(),
+        )
+        self.assertEqual(sum(report.episodes.values()), 7)
+        self.assertEqual(report.cache, {"HIT": 6, "MISS": 1})
+        self.assertEqual(report.partial, 7)
+        self.assertEqual(report.downloads, {"example": 2})
+        self.assertEqual(report.audience, 1)
+        self.assertEqual(report.countries, {"ES": 2})
+        self.assertEqual(report.excluded, 2)
+        self.assertEqual(report.missing_metadata, 1)
+
+    def test_reads_gzip_and_identity_responses_across_r2_pages(self):
+        row = {"test": 1}
+        line = json.dumps(row).encode() + b"\n"
+        def page(key, info):
+            return io.BytesIO(json.dumps({
+                "success": True, "result": [{"key": key}], "result_info": info,
+            }).encode())
+
+        pages = [
+            page("http-requests/20261210/a.gz", {"is_truncated": True, "cursor": "next+page"}),
+            io.BytesIO(gzip.compress(line)),
+            page("http-requests/20261210/b.gz", {"is_truncated": False}),
+            io.BytesIO(line),
+        ]
+        with patch.object(logpush_report.urllib.request, "urlopen", side_effect=pages) as open_url:
+            records = list(logpush_report.r2_records(
+                "a" * 32, "private-bucket", "http-requests", "example-token",
+                START, START + timedelta(hours=1),
+            ))
+        self.assertEqual(records, [row, row])
+        first_url = open_url.call_args_list[0].args[0].full_url
+        next_url = open_url.call_args_list[2].args[0].full_url
+        self.assertEqual(parse_qs(urlsplit(first_url).query)["prefix"], ["http-requests/20261210/"])
+        self.assertEqual(parse_qs(urlsplit(next_url).query)["cursor"], ["next+page"])
+
+    def test_minimum_bytes_handles_seconds_hms_and_invalid_metadata(self):
+        self.assertEqual(logpush_report.minimum_bytes("1000000", "120"), 500000)
+        self.assertEqual(logpush_report.minimum_bytes("1000000", "0:02:00"), 500000)
+        self.assertEqual(logpush_report.minimum_bytes("600", "00:20"), 600)
+        self.assertIsNone(logpush_report.minimum_bytes("600", "unknown"))

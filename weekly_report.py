@@ -19,11 +19,14 @@ MIT License.
 """
 import base64, glob, gzip, json, os, re, smtplib, subprocess, sys, time
 import urllib.error, urllib.parse, urllib.request
+import xml.etree.ElementTree as ET
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from email.mime.text import MIMEText
 from html import escape
 from pathlib import Path
+
+import logpush_report
 
 
 def _handle_cli_args():
@@ -70,6 +73,9 @@ CF_ZONE_TAG  = env("CFPS_CLOUDFLARE_ZONE_TAG", "")
 PODCAST_HOST = env("CFPS_PODCAST_HOST", "")
 R2_BUCKET    = env("CFPS_R2_BUCKET", "")
 R2_DATASET   = env("CFPS_R2_DATASET", "r2")
+LOGPUSH_BUCKET = env("CFPS_LOGPUSH_BUCKET", "")
+LOGPUSH_PREFIX = env("CFPS_LOGPUSH_PREFIX", "http-requests")
+LOGPUSH_START = env("CFPS_LOGPUSH_STARTED", "")
 WINDOW_DAYS  = int(env("CFPS_WINDOW_DAYS", "7"))
 EPISODE_RE   = env("CFPS_EPISODE_REGEX", r"/([^/]+?)\.mp3")  # captura el "id" del episodio de la URI
 BRAND        = env("CFPS_BRAND", "My Podcast")
@@ -386,6 +392,36 @@ def episode_titles():
     return titles
 
 
+def logpush_episode_metadata():
+    if not FEED_URL:
+        raise RuntimeError("CFPS_FEED_URL is required for the Logpush report")
+    request = urllib.request.Request(
+        FEED_URL,
+        headers={"User-Agent": "cf-podcast-stats/1.0 (+https://github.com/csahuquillo/cf-podcast-stats)"},
+    )
+    with urllib.request.urlopen(request, timeout=20) as response:
+        feed = ET.parse(response)
+    titles = {}
+    thresholds = {}
+    for item in feed.findall("./channel/item"):
+        enclosure = item.find("enclosure")
+        if enclosure is None:
+            continue
+        path = urllib.parse.urlsplit(enclosure.get("url", "")).path
+        match = re.search(EPISODE_RE, path)
+        if not match:
+            continue
+        episode = match.group(1)
+        titles[episode] = item.findtext("title", default=episode)
+        duration = item.findtext("{http://www.itunes.com/dtds/podcast-1.0.dtd}duration")
+        threshold = logpush_report.minimum_bytes(enclosure.get("length"), duration)
+        if threshold:
+            thresholds[episode] = threshold
+    if not thresholds:
+        raise RuntimeError("RSS did not provide any episode durations and sizes")
+    return titles, thresholds
+
+
 # ─────────────────────────── parse ───────────────────────────
 def parse(cutoff):
     dls = []; total_req = 0; excluded = 0
@@ -653,6 +689,63 @@ def build_combined_html(r2_counts, r2_total, edge_counts, cache_statuses,
 </table></td></tr></table></body></html>"""
 
 
+def build_logpush_html(report, cutoff, end, titles, started):
+    def episode_title(episode):
+        return titles.get(episode) or episode.replace("-", " ").capitalize()
+
+    def table(headers, rows):
+        headings = "".join(f'<th style="padding:8px;text-align:left;">{escape(title)}</th>' for title in headers)
+        cells = "".join(
+            '<tr>' + "".join(f'<td style="padding:8px;border-top:1px solid #e5e9f0;">{escape(str(value))}</td>'
+                             for value in row) + "</tr>" for row in rows
+        )
+        return f'<table width="100%" cellspacing="0"><thead><tr>{headings}</tr></thead><tbody>{cells}</tbody></table>'
+
+    first = report.first_request.strftime("%d/%m/%Y %H:%M UTC") if report.first_request else "sin registros"
+    last = report.last_request.strftime("%d/%m/%Y %H:%M UTC") if report.last_request else "sin registros"
+    coverage = (f'La captura empezó el {started:%d/%m/%Y %H:%M UTC}. Esta semana tiene cobertura parcial.'
+                if started > cutoff else "")
+    episode_rows = (
+        (episode_title(episode), f"{requests:,}", f"{report.downloads[episode]:,}")
+        for episode, requests in report.episodes.most_common(25)
+    )
+    days = ((day.strftime("%d/%m/%Y"), f"{count:,}") for day, count in sorted(report.days.items()))
+    apps = ((app, f"{count:,}") for app, count in report.apps.most_common(10))
+    countries = ((country, f"{count:,}") for country, count in report.countries.most_common(10))
+    overview = f"""<tr><td style="padding:22px 24px;">
+    <strong>{sum(report.episodes.values()):,}</strong> peticiones MP3 ·
+    <strong>{report.cache["HIT"]:,}</strong> aciertos de caché ·
+    <strong>{sum(report.downloads.values()):,}</strong> descargas estimadas<br>
+    <strong>{report.audience:,}</strong> combinaciones distintas de IP y agente de usuario entre las descargas estimadas</td></tr>"""
+    return f"""<!DOCTYPE html><html lang="es"><meta charset="utf-8">
+<body style="margin:0;background:#f4f6fa;font:15px Arial,sans-serif;color:#1a2540;">
+<table width="100%" cellpadding="0" cellspacing="0"><tr><td align="center" style="padding:22px 10px;">
+<table width="100%" style="max-width:680px;background:#fff;border-radius:12px;" cellspacing="0">
+<tr><td style="padding:24px;background:#0f1729;color:#fff;">
+  <div style="font-size:13px;color:#8ce596;">{escape(BRAND)}</div>
+  <h1 style="font-size:24px;margin:6px 0;">Informe semanal del podcast</h1>
+  <div>{cutoff:%d/%m/%Y %H:%M} a {end:%d/%m/%Y %H:%M} UTC</div></td></tr>
+{overview}
+{edge_breakdown_html(report.cache, report.partial)}
+<tr><td style="padding:8px 24px;"><h2 style="font-size:16px;">Episodios</h2>
+{table(("Episodio", "Peticiones", "Descargas estimadas"), episode_rows)}</td></tr>
+<tr><td style="padding:8px 24px;"><h2 style="font-size:16px;">Actividad diaria</h2>
+{table(("Día UTC", "Peticiones"), days)}</td></tr>
+<tr><td style="padding:8px 24px;"><h2 style="font-size:16px;">Descargas estimadas por app y país</h2>
+{table(("App", "Descargas estimadas"), apps)}
+{table(("País", "Descargas estimadas"), countries)}</td></tr>
+<tr><td style="padding:18px 24px;font-size:13px;color:#42516d;">
+  <p>{coverage} Registros recibidos entre {first} y {last}. Los últimos minutos pueden llegar con retraso.</p>
+  <p>Cloudflare exporta sin muestreo los GET de MP3 con respuesta 200 o 206. Una descarga estimada exige
+  al menos una respuesta con el equivalente aproximado a 60 segundos de audio, calculado a partir del
+  tamaño y la duración del RSS. Se cuenta una entrega por episodio, IP y agente de usuario cada 24 horas.
+  Los rangos cortos no se suman. Un oyente puede usar varias IP o apps, y varios oyentes pueden compartirlas.
+  Las descargas estimadas miden entrega de audio y no confirman su reproducción.</p>
+  <p>{report.excluded:,} peticiones excluidas de la estimación por identificación ausente, bots o filtros técnicos.
+  {report.missing_metadata:,} sin tamaño o duración disponible.</p>
+</td></tr></table></td></tr></table></body></html>"""
+
+
 # ─────────────────────────── email ───────────────────────────
 def send_email(html, subject):
     msg = MIMEText(html, "html", "utf-8")
@@ -680,15 +773,16 @@ def main():
         return
     test = "--test" in sys.argv
     dry_run = "--dry-run" in sys.argv
-    if SOURCE not in ("cloudfront", "r2", "edge", "combined"):
-        sys.exit("CFPS_SOURCE debe ser 'cloudfront', 'r2', 'edge' o 'combined'.")
-    if dry_run and SOURCE not in ("r2", "edge", "combined"):
-        sys.exit("--dry-run solo está disponible para los informes R2, edge y combined.")
+    if SOURCE not in ("cloudfront", "r2", "edge", "combined", "logpush"):
+        sys.exit("CFPS_SOURCE debe ser 'cloudfront', 'r2', 'edge', 'combined' o 'logpush'.")
+    if dry_run and SOURCE == "cloudfront":
+        sys.exit("--dry-run está disponible para los informes de Cloudflare.")
     if SOURCE == "cloudfront" and not BUCKET:
         sys.exit("CFPS_LOG_BUCKET no configurado (ver config.example.env / README).")
     if SOURCE == "cloudfront":
         STATE_DIR.mkdir(parents=True, exist_ok=True)
-    cutoff = datetime.now(timezone.utc) - timedelta(days=WINDOW_DAYS)
+    end = datetime.now(timezone.utc)
+    cutoff = end - timedelta(days=WINDOW_DAYS)
     if SOURCE == "r2":
         per_episode, total_requests = fetch_r2_aggregates(cutoff)
         html = build_r2_html(per_episode, total_requests, cutoff, episode_titles())
@@ -701,6 +795,22 @@ def main():
         per_episode, cache_statuses, partial_requests, sample_interval = fetch_edge_aggregates(cutoff)
         html = build_combined_html(r2_counts, r2_total, per_episode, cache_statuses,
                                    partial_requests, sample_interval, cutoff, episode_titles())
+    elif SOURCE == "logpush":
+        if not PODCAST_HOST or not LOGPUSH_START or not 1 <= WINDOW_DAYS <= 7:
+            raise RuntimeError("Logpush requires a podcast host, capture start time and a window from 1 to 7 days")
+        started = datetime.fromisoformat(LOGPUSH_START.replace("Z", "+00:00"))
+        if started.tzinfo is None or started > end:
+            raise RuntimeError("The Logpush capture start must be a past timestamp with time zone")
+        started = started.astimezone(timezone.utc)
+        titles, thresholds = logpush_episode_metadata()
+        token = _load_cloudflare_api_token()
+        records = logpush_report.r2_records(CF_ACCOUNT, LOGPUSH_BUCKET, LOGPUSH_PREFIX, token,
+                                          max(cutoff, started), end)
+        report = logpush_report.summarize(records, max(cutoff, started), end, PODCAST_HOST, EPISODE_RE,
+                                          thresholds, ua_family, BOT, EXCLUDE_IPS)
+        if not report.episodes:
+            raise RuntimeError("No matching MP3 records in the private Logpush bucket")
+        html = build_logpush_html(report, cutoff, end, titles, started)
     else:
         log(f"[logs] {sync_logs(cutoff)} files in range")
         dls, total_req, excluded = parse(cutoff)
@@ -721,10 +831,17 @@ def main():
             if (time.time() - os.path.getmtime(f)) > WINDOW_DAYS * 86400 + 172800:
                 os.remove(f)
     report_name = "informe semanal de peticiones MP3" if SOURCE in ("edge", "combined") else "weekly download report"
+    if SOURCE == "logpush":
+        report_name = "informe semanal del podcast"
     subj = f"📊 {BRAND} — {'[TEST] ' if test else ''}{report_name} · {datetime.now().strftime('%d %b %Y')}"
     if dry_run:
         if SOURCE == "r2":
             log(f"[dry-run] R2 MP3 GET requests={total_requests}, episode paths={len(per_episode)}")
+        elif SOURCE == "logpush":
+            log(f"[dry-run] Logpush MP3 GET requests={sum(report.episodes.values())}, "
+                f"cache HIT={report.cache['HIT']}, HTTP 206={report.partial}, "
+                f"estimated downloads={sum(report.downloads.values())}, audience pairs={report.audience}, "
+                f"episode paths={len(report.episodes)}")
         else:
             log(f"[dry-run] Cloudflare edge MP3 GET requests={sum(cache_statuses.values())}, "
                 f"cache HIT={cache_statuses['HIT']}, HTTP 206={partial_requests}, "
