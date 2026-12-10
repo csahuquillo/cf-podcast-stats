@@ -158,13 +158,13 @@ def fetch_r2_aggregates(cutoff):
         "timeframe": {"from": int(cutoff.timestamp() * 1000), "to": int(end.timestamp() * 1000)},
         "dry": True,
         "ignoreSeries": True,
-        "limit": 2000,
         "parameters": {
             "datasets": [R2_DATASET],
             "filters": filters,
             "filterCombination": "and",
             "calculations": [{"operator": "count", "alias": "observed_requests"}],
             "groupBys": [{"type": "string", "value": "request.uri"}],
+            "limit": 2000,
         },
         "view": "calculations",
     }
