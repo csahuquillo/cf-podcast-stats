@@ -98,7 +98,8 @@ logs mean they are not guaranteed to cover exactly the same requests.
 
 The `logpush` source reads unsampled HTTP Requests logs from a private R2 bucket. Set
 `CFPS_LOGPUSH_BUCKET`, `CFPS_LOGPUSH_STARTED`, `CFPS_PODCAST_HOST` and `CFPS_FEED_URL`.
-Use an object-read token through `CFPS_CLOUDFLARE_API_TOKEN` or its SSM parameter. Logpush must write
+Use an object-read token through `CFPS_CLOUDFLARE_API_TOKEN` or its SSM parameter. For a bucket-scoped
+token, install `boto3` and set `CFPS_LOGPUSH_S3_KEY_ID` to the token ID. Logpush must write
 NDJSON with RFC3339 timestamps under `CFPS_LOGPUSH_PREFIX/{DATE}/`. The reader uses batch metadata
 and response body bytes, and never saves IP addresses or user agents locally. The report shows observed
 requests, cache states, HTTP 206 responses, and a conservative download estimate based on individual

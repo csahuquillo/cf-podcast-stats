@@ -2,7 +2,6 @@
 
 import gzip
 import hashlib
-import io
 import ipaddress
 import json
 import os
@@ -11,6 +10,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from math import ceil
@@ -68,11 +68,7 @@ def r2_records(account, bucket, prefix, token, cutoff, end):
                 request = urllib.request.Request(f"{endpoint}/{key}", headers=headers)
                 try:
                     with urllib.request.urlopen(request, timeout=30) as response:
-                        with io.BufferedReader(response) as stream:
-                            batch = gzip.GzipFile(fileobj=stream) if stream.peek(2).startswith(b"\x1f\x8b") else stream
-                            for line in batch:
-                                if line.strip():
-                                    yield json.loads(line)
+                        yield from batch_records(response.read())
                 except urllib.error.HTTPError as error:
                     if error.code == 404:
                         raise RuntimeError("A Logpush batch expired during the report") from None
@@ -86,6 +82,37 @@ def r2_records(account, bucket, prefix, token, cutoff, end):
             cursors.add(cursor)
             params["cursor"] = cursor
         day += timedelta(days=1)
+
+
+def s3_records(account, bucket, prefix, token, key_id, cutoff, end):
+    """Use R2's S3 API for credentials scoped to a single bucket."""
+    import boto3
+    from botocore.config import Config
+
+    if not re.fullmatch(r"[a-f0-9]{32}", account) or not re.fullmatch(r"[a-f0-9]{32}", key_id):
+        raise RuntimeError("Account ID and R2 access key ID must be 32 hexadecimal characters")
+    client = boto3.client(
+        "s3", endpoint_url=f"https://{account}.r2.cloudflarestorage.com", region_name="auto",
+        aws_access_key_id=key_id, aws_secret_access_key=hashlib.sha256(token.encode()).hexdigest(),
+        config=Config(connect_timeout=10, read_timeout=30, retries={"max_attempts": 2}),
+    )
+    paginator = client.get_paginator("list_objects_v2")
+    day = cutoff.date()
+    while day <= end.date():
+        for page in paginator.paginate(Bucket=bucket, Prefix=f"{prefix.rstrip('/')}/{day:%Y%m%d}/"):
+            for entry in page.get("Contents", ()):
+                response = client.get_object(Bucket=bucket, Key=entry["Key"])
+                with closing(response["Body"]) as stream:
+                    yield from batch_records(stream.read())
+        day += timedelta(days=1)
+
+
+def batch_records(body):
+    if body.startswith(b"\x1f\x8b"):
+        body = gzip.decompress(body)
+    for line in body.splitlines():
+        if line.strip():
+            yield json.loads(line)
 
 
 def summarize(records, cutoff, end, host, episode_regex, thresholds, ua_family, bot, exclude_ips):

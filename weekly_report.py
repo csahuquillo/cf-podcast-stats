@@ -76,6 +76,7 @@ R2_DATASET   = env("CFPS_R2_DATASET", "r2")
 LOGPUSH_BUCKET = env("CFPS_LOGPUSH_BUCKET", "")
 LOGPUSH_PREFIX = env("CFPS_LOGPUSH_PREFIX", "http-requests")
 LOGPUSH_START = env("CFPS_LOGPUSH_STARTED", "")
+LOGPUSH_S3_KEY_ID = env("CFPS_LOGPUSH_S3_KEY_ID", "")
 WINDOW_DAYS  = int(env("CFPS_WINDOW_DAYS", "7"))
 EPISODE_RE   = env("CFPS_EPISODE_REGEX", r"/([^/]+?)\.mp3")  # captura el "id" del episodio de la URI
 BRAND        = env("CFPS_BRAND", "My Podcast")
@@ -804,9 +805,14 @@ def main():
         started = started.astimezone(timezone.utc)
         titles, thresholds = logpush_episode_metadata()
         token = _load_cloudflare_api_token()
-        records = logpush_report.r2_records(CF_ACCOUNT, LOGPUSH_BUCKET, LOGPUSH_PREFIX, token,
-                                          max(cutoff, started), end)
-        report = logpush_report.summarize(records, max(cutoff, started), end, PODCAST_HOST, EPISODE_RE,
+        capture_cutoff = max(cutoff, started)
+        if LOGPUSH_S3_KEY_ID:
+            records = logpush_report.s3_records(CF_ACCOUNT, LOGPUSH_BUCKET, LOGPUSH_PREFIX, token,
+                                               LOGPUSH_S3_KEY_ID, capture_cutoff, end)
+        else:
+            records = logpush_report.r2_records(CF_ACCOUNT, LOGPUSH_BUCKET, LOGPUSH_PREFIX, token,
+                                               capture_cutoff, end)
+        report = logpush_report.summarize(records, capture_cutoff, end, PODCAST_HOST, EPISODE_RE,
                                           thresholds, ua_family, BOT, EXCLUDE_IPS)
         if not report.episodes:
             raise RuntimeError("No matching MP3 records in the private Logpush bucket")
