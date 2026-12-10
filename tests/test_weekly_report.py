@@ -63,14 +63,20 @@ class R2ReportTests(unittest.TestCase):
         report.R2_BUCKET = "sahuquillo-media"
         report.R2_DATASET = "r2"
         report.WINDOW_DAYS = 7
-        response = {"success": True, "result": {"calculations": [{"aggregates": [{
-            "groups": [{"key": "request.uri", "value": "/episodes/117-test.mp3"}],
-            "value": 4,
-        }]}]}}
-        with patch.object(report, "_cf_request", return_value=response) as request:
+        episodes = Counter({f"{index}-test": index for index in range(1, 13)})
+        aggregates = [
+            {"groups": [{"key": "request.uri", "value": f"/episodes/{episode}.mp3"}], "value": count}
+            for episode, count in episodes.items()
+        ]
+
+        def observability_response(url, payload, *, token):
+            group_limit = payload["parameters"].get("limit", 10)
+            return {"success": True, "result": {"calculations": [{"aggregates": aggregates[:group_limit]}]}}
+
+        with patch.object(report, "_cf_request", side_effect=observability_response) as request:
             counts, total = report.fetch_r2_aggregates(datetime.now(timezone.utc) - timedelta(days=7))
-        self.assertEqual(counts, Counter({"117-test": 4}))
-        self.assertEqual(total, 4)
+        self.assertEqual(counts, episodes)
+        self.assertEqual(total, sum(episodes.values()))
         self.assertEqual(request.call_args.kwargs["token"], "test-token")
 
     def test_r2_dry_run_neither_sends_email_nor_creates_state_dir(self):
