@@ -7,6 +7,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 import logpush_report
+import op3_report
 
 
 START = datetime(2026, 12, 10, tzinfo=timezone.utc)
@@ -74,6 +75,29 @@ class LogpushReportTests(unittest.TestCase):
         self.assertIn("1 con respuestas de hasta dos bytes", html)
         self.assertIn("Bots y rastreadores", html)
         self.assertIn("Título &lt;ejemplo&gt;", html)
+
+    def test_shows_op3_downloads_below_cloudflare_traffic(self):
+        import weekly_report
+
+        end = START + timedelta(hours=5)
+        report = logpush_report.Report()
+        report.episodes["cloudflare-episode"] = 643
+        report.cache["HIT"] = 600
+        op3 = op3_report.Downloads()
+        op3.by_episode["op3-episode"] = 124
+        op3.titles["op3-episode"] = "Power Automate <OP3>"
+        op3.first = START
+        op3.last = end
+        html = weekly_report.build_logpush_html(report, START, end, {}, START, op3=op3)
+        before, after = html.split("Descargas según OP3, por episodio")
+        self.assertIn("643", before)
+        self.assertIn("600", before)
+        self.assertIn("124 descargas", after)
+        self.assertIn("Power Automate &lt;OP3&gt;", after)
+        self.assertNotIn("643", after)
+        degraded = weekly_report.build_logpush_html(report, START, end, {}, START, op3_unavailable=True)
+        self.assertIn("La API de OP3 no devolvió datos utilizables", degraded)
+        self.assertIn("643", degraded)
 
     def test_reads_gzip_and_identity_responses_across_r2_pages(self):
         row = {"test": 1}

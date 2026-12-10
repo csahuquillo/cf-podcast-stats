@@ -27,6 +27,7 @@ from html import escape
 from pathlib import Path
 
 import logpush_report
+import op3_report
 
 
 def _handle_cli_args():
@@ -77,6 +78,8 @@ LOGPUSH_BUCKET = env("CFPS_LOGPUSH_BUCKET", "")
 LOGPUSH_PREFIX = env("CFPS_LOGPUSH_PREFIX", "http-requests")
 LOGPUSH_START = env("CFPS_LOGPUSH_STARTED", "")
 LOGPUSH_S3_KEY_ID = env("CFPS_LOGPUSH_S3_KEY_ID", "")
+OP3_SHOW_UUID = env("CFPS_OP3_SHOW_UUID", "")
+OP3_API_TOKEN = env("CFPS_OP3_API_TOKEN", "")
 WINDOW_DAYS  = int(env("CFPS_WINDOW_DAYS", "7"))
 EPISODE_RE   = env("CFPS_EPISODE_REGEX", r"/([^/]+?)\.mp3")  # captura el "id" del episodio de la URI
 BRAND        = env("CFPS_BRAND", "My Podcast")
@@ -690,7 +693,7 @@ def build_combined_html(r2_counts, r2_total, edge_counts, cache_statuses,
 </table></td></tr></table></body></html>"""
 
 
-def build_logpush_html(report, cutoff, end, titles, started):
+def build_logpush_html(report, cutoff, end, titles, started, *, op3=None, op3_unavailable=False):
     def number(value):
         return f"{value:,}".replace(",", ".")
 
@@ -715,6 +718,35 @@ def build_logpush_html(report, cutoff, end, titles, started):
                 f'<td align="right" style="padding:7px 4px;font-weight:700;">{number(count)}{estimate}</td></tr>'
             )
         return "".join(rows)
+
+    def op3_section():
+        if op3_unavailable:
+            body = "La API de OP3 no devolvió datos utilizables en esta ejecución."
+        elif op3 is None:
+            return ""
+        elif not op3.by_episode:
+            body = "La API de OP3 aún no devuelve descargas para este periodo."
+        else:
+            total = number(sum(op3.by_episode.values()))
+            rows = ranked_rows(op3.by_episode, "#7556cb", lambda key: op3.titles.get(key, "Episodio sin identificar"),
+                               Counter(), None)
+            body = (f'<p style="font-size:14px;margin:0 0 8px;"><strong>{total} descargas</strong>'
+                    f' · Registros del {op3.first:%d/%m %H:%M} al {op3.last:%d/%m %H:%M} UTC</p>'
+                    f'<table aria-label="Descargas de OP3 por episodio" width="100%" cellpadding="0" '
+                    f'cellspacing="0">{rows}</table>')
+        return f"""<tr><td style="padding:18px 26px 26px;">
+          <div style="border-top:2px solid #e6def9;padding-top:14px;">
+            <h2 style="font-size:16px;margin:0 0 8px;color:#422a89;">Descargas según OP3, por episodio</h2>
+            <p style="font-size:12px;margin:0 0 10px;color:#546277;">
+              Ventana del informe · {cutoff:%d/%m/%Y %H:%M} a {end:%d/%m/%Y %H:%M} UTC
+            </p>
+            {body}
+            <p style="font-size:12px;line-height:1.5;margin:10px 0 0;color:#546277;">
+              Fuente · Registro de descargas de la API de OP3, con el filtro de bots de OP3.
+              Algunos registros pueden publicarse con retraso.
+            </p>
+          </div>
+        </td></tr>"""
 
     downloads = sum(report.downloads.values())
     episodes = ranked_rows(report.episodes, "#39d353", episode_title, report.downloads, 10)
@@ -761,7 +793,7 @@ def build_logpush_html(report, cutoff, end, titles, started):
     {kpi(number(sum(report.episodes.values())), "Peticiones MP3")}
     {kpi(number(report.cache["HIT"]), "Desde caché (HIT)")}
     {kpi(number(len(report.episodes)), "Episodios")}
-    {kpi(number(downloads) if downloads else "—", "Descargas estimadas")}
+    {kpi(number(downloads) if downloads else "—", "Descargas estimadas<br>de Cloudflare")}
   </tr></table></td></tr>
   <tr><td style="padding:0 26px 8px;">
     <div style="background:#f0f7ff;border-left:3px solid #4b8bff;border-radius:8px;padding:12px 14px;font-size:13px;line-height:1.55;">
@@ -790,11 +822,12 @@ def build_logpush_html(report, cutoff, end, titles, started):
   {edge_breakdown_html(report.cache, report.partial)}
   <tr><td style="padding:8px 26px 24px;font-size:12px;line-height:1.5;color:#546277;">
     {batch_period} Las gráficas cuentan peticiones, incluidas las comprobaciones y los bots.
-    «Estim.» indica descargas estimadas.
+    «Estim.» indica descargas estimadas a partir de Cloudflare.
     Los fragmentos cortos quedan fuera de la estimación porque pueden solaparse. El criterio usa tamaño y duración
     del RSS y agrupa por episodio, IP y agente de usuario. La entrega de audio por sí sola no confirma su reproducción.
     Cloudflare entrega los lotes con retraso y el informe incluye los que han llegado al ejecutarse.
   </td></tr>
+  {op3_section()}
 </table></td></tr></table></body></html>"""
 
 
@@ -867,7 +900,16 @@ def main():
                                           thresholds, ua_family, BOT, EXCLUDE_IPS)
         if not report.episodes:
             raise RuntimeError("No matching MP3 records in the private Logpush bucket")
-        html = build_logpush_html(report, cutoff, end, titles, started)
+        op3 = None
+        op3_unavailable = False
+        if OP3_SHOW_UUID:
+            try:
+                op3 = op3_report.fetch_downloads(OP3_SHOW_UUID, cutoff, end, OP3_API_TOKEN)
+            except op3_report.OP3Error as error:
+                op3_unavailable = True
+                log(f"[op3] {error}")
+        html = build_logpush_html(report, cutoff, end, titles, started,
+                                  op3=op3, op3_unavailable=op3_unavailable)
     else:
         log(f"[logs] {sync_logs(cutoff)} files in range")
         dls, total_req, excluded = parse(cutoff)
@@ -899,6 +941,9 @@ def main():
                 f"cache HIT={report.cache['HIT']}, HTTP 206={report.partial}, "
                 f"estimated downloads={sum(report.downloads.values())}, audience pairs={report.audience}, "
                 f"episode paths={len(report.episodes)}")
+            if op3 is not None:
+                log(f"[dry-run] OP3 downloads={sum(op3.by_episode.values())}, "
+                    f"episodes={sum(bool(episode) for episode in op3.by_episode)}")
         else:
             log(f"[dry-run] Cloudflare edge MP3 GET requests={sum(cache_statuses.values())}, "
                 f"cache HIT={cache_statuses['HIT']}, HTTP 206={partial_requests}, "

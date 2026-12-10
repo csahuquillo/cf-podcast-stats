@@ -106,6 +106,12 @@ requests, cache states, HTTP 206 responses, and a conservative download estimate
 deliveries of approximately one minute of audio and 24-hour deduplication. The first reporting window
 may be incomplete, and the most recent batches may arrive after the reporting run.
 
+Set `CFPS_OP3_SHOW_UUID` to add a separate episode download table to the Logpush report. It reads
+OP3's processed download records with OP3's bot exclusion, for the report's full window. It does
+not use the OP3 dashboard's episode aggregates. The default is OP3's documented public preview
+token. Configure `CFPS_OP3_API_TOKEN` through the service's secret configuration if a dedicated
+token is needed. The report indicates when OP3 data is unavailable.
+
 ### 2. Enable CloudFront standard logging (legacy source)
 
 In the CloudFront distribution that serves your podcast (e.g. `podcast.example.com`), turn on
