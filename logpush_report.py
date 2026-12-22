@@ -17,6 +17,13 @@ from math import ceil
 from typing import Optional
 
 
+# Browsers preload a player by requesting the whole file and dropping the connection after the
+# first 2-3 MB, which already exceeds one minute of audio. Require clearly more than that buffer.
+BROWSER_MINIMUM_BYTES = 5 * 1024 * 1024
+# One minute at 256 kbps, for episodes whose RSS duration is missing or zero.
+FALLBACK_MINIMUM_BYTES = 1_920_000
+
+
 @dataclass
 class Report:
     episodes: Counter = field(default_factory=Counter)
@@ -33,6 +40,8 @@ class Report:
     probes: int = 0
     below_threshold: int = 0
     missing_metadata: int = 0
+    browser_preloads: int = 0
+    watch_copies: int = 0
     first_request: Optional[datetime] = None
     last_request: Optional[datetime] = None
 
@@ -119,9 +128,11 @@ def batch_records(body):
             yield json.loads(line)
 
 
-def summarize(records, cutoff, end, host, episode_regex, thresholds, ua_family, bot, exclude_ips):
+def summarize(records, cutoff, end, host, episode_regex, thresholds, ua_family, bot, exclude_ips,
+              browser="Web browser", sizes=None):
     """Count HTTP activity and deduplicate qualifying deliveries in memory."""
     report = Report()
+    sizes = sizes or {}
     seen_requests = set()
     last_download = {}
     candidates = []
@@ -171,12 +182,20 @@ def summarize(records, cutoff, end, host, episode_regex, thresholds, ua_family, 
         if body_bytes <= 2:
             report.probes += 1
             continue
+        if agent.lower().startswith("atc/"):
+            # Apple Watch sync repeats the iPhone download; the IAB guidelines exclude it.
+            report.watch_copies += 1
+            continue
         threshold = thresholds.get(episode)
         if threshold is None:
             report.missing_metadata += 1
             continue
         if body_bytes < threshold:
             report.below_threshold += 1
+            continue
+        size = sizes.get(episode, BROWSER_MINIMUM_BYTES)
+        if app == browser and body_bytes < min(size, BROWSER_MINIMUM_BYTES):
+            report.browser_preloads += 1
             continue
         key = address.packed[:8] if address.version == 6 else address.packed
         identity = hashlib.blake2b(key + agent.encode(), key=salt, digest_size=16).digest()

@@ -407,6 +407,7 @@ def logpush_episode_metadata():
         feed = ET.parse(response)
     titles = {}
     thresholds = {}
+    sizes = {}
     for item in feed.findall("./channel/item"):
         enclosure = item.find("enclosure")
         if enclosure is None:
@@ -419,11 +420,16 @@ def logpush_episode_metadata():
         titles[episode] = item.findtext("title", default=episode)
         duration = item.findtext("{http://www.itunes.com/dtds/podcast-1.0.dtd}duration")
         threshold = logpush_report.minimum_bytes(enclosure.get("length"), duration)
+        length = enclosure.get("length") or ""
+        size = int(length) if length.isdigit() else 0
+        if size:
+            sizes[episode] = size
+            threshold = threshold or min(size, logpush_report.FALLBACK_MINIMUM_BYTES)
         if threshold:
             thresholds[episode] = threshold
     if not thresholds:
-        raise RuntimeError("RSS did not provide any episode durations and sizes")
-    return titles, thresholds
+        raise RuntimeError("RSS did not provide any episode sizes")
+    return titles, thresholds, sizes
 
 
 # ─────────────────────────── parse ───────────────────────────
@@ -774,7 +780,9 @@ def build_logpush_html(report, cutoff, end, titles, started, *, op3=None, op3_un
         (report.excluded, "excluidas por bots, filtros técnicos o falta de identificación"),
         (report.probes, "con respuestas de hasta dos bytes"),
         (report.below_threshold, "con respuestas por debajo del umbral de audio"),
-        (report.missing_metadata, "sin tamaño o duración en el RSS"),
+        (report.browser_preloads, "por precarga del reproductor web"),
+        (report.watch_copies, "por copias del Apple Watch"),
+        (report.missing_metadata, "sin tamaño en el RSS"),
     ]
     excluded = " · ".join(f"{number(count)} {label}" for count, label in filters if count)
     filter_note = f'<p style="margin:8px 0 0;">{excluded}.</p>' if excluded else ""
@@ -790,16 +798,17 @@ def build_logpush_html(report, cutoff, end, titles, started, *, op3=None, op3_un
     <div style="color:#b4bfd2;font-size:13px;">{coverage} · Cloudflare Logpush</div>
   </td></tr>
   <tr><td style="padding:10px 12px;"><table width="100%" cellpadding="0" cellspacing="0"><tr>
-    {kpi(number(sum(report.episodes.values())), "Peticiones MP3")}
-    {kpi(number(report.cache["HIT"]), "Desde caché (HIT)")}
-    {kpi(number(len(report.episodes)), "Episodios")}
     {kpi(number(downloads) if downloads else "—", "Descargas estimadas<br>de Cloudflare")}
+    {kpi(number(sum(op3.by_episode.values())) if op3 else "—", "Descargas<br>según OP3")}
+    {kpi(number(report.request_apps[BOT]), "Peticiones<br>de bots")}
+    {kpi(number(sum(report.episodes.values())), "Peticiones MP3<br>(no son descargas)")}
   </tr></table></td></tr>
   <tr><td style="padding:0 26px 8px;">
     <div style="background:#f0f7ff;border-left:3px solid #4b8bff;border-radius:8px;padding:12px 14px;font-size:13px;line-height:1.55;">
       <strong>{estimate_note}</strong><br>
       Una app puede hacer varias peticiones al pedir un solo episodio. Cada una puede traer un fragmento del MP3.
       La estimación exige cerca de un minuto de audio en una respuesta y agrupa las repeticiones del episodio en 24 horas.
+      En navegadores exige 5 MB, porque el reproductor de la web precarga audio sin que nadie lo escuche.
       {filter_note}
     </div>
   </td></tr>
@@ -887,7 +896,7 @@ def main():
         if started.tzinfo is None or started > end:
             raise RuntimeError("The Logpush capture start must be a past timestamp with time zone")
         started = started.astimezone(timezone.utc)
-        titles, thresholds = logpush_episode_metadata()
+        titles, thresholds, sizes = logpush_episode_metadata()
         token = _load_cloudflare_api_token()
         capture_cutoff = max(cutoff, started)
         if LOGPUSH_S3_KEY_ID:
@@ -897,7 +906,7 @@ def main():
             records = logpush_report.r2_records(CF_ACCOUNT, LOGPUSH_BUCKET, LOGPUSH_PREFIX, token,
                                                capture_cutoff, end)
         report = logpush_report.summarize(records, capture_cutoff, end, PODCAST_HOST, EPISODE_RE,
-                                          thresholds, ua_family, BOT, EXCLUDE_IPS)
+                                          thresholds, ua_family, BOT, EXCLUDE_IPS, sizes=sizes)
         if not report.episodes:
             raise RuntimeError("No matching MP3 records in the private Logpush bucket")
         op3 = None

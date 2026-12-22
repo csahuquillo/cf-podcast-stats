@@ -55,6 +55,41 @@ class LogpushReportTests(unittest.TestCase):
         self.assertEqual(report.request_apps, {"App": 5, "bot": 1, "Prueba técnica": 1})
         self.assertEqual(report.request_countries, {"ES": 7})
 
+    def test_ignores_browser_preloads_and_apple_watch_copies(self):
+        import weekly_report
+
+        safari = "Mozilla/5.0 (iPhone) AppleWebKit/605.1.15 Safari/604.1"
+        megabyte = 1024 * 1024
+        records = [
+            request("preload", 1, ClientRequestUserAgent=safari, EdgeResponseBodyBytes=2 * megabyte),
+            request("played", 2, ClientRequestUserAgent=safari, EdgeResponseBodyBytes=6 * megabyte),
+            request("short-episode", 2, ClientRequestUserAgent=safari, EdgeResponseBodyBytes=3 * megabyte,
+                    ClientRequestPath="/episodes/short.mp3"),
+            request("phone", 3, ClientRequestUserAgent="Podcasts/4027 CFNetwork/3896", EdgeResponseBodyBytes=2 * megabyte),
+            request("watch", 3, ClientRequestUserAgent="atc/1.0 watchOS/27.3", EdgeResponseBodyBytes=50 * megabyte),
+        ]
+        report = logpush_report.summarize(
+            records, START, START + timedelta(hours=5), "podcast.example.com", r"/([^/]+?)\.mp3",
+            {"example": megabyte, "short": megabyte}, weekly_report.ua_family, weekly_report.BOT, set(),
+            sizes={"example": 50 * megabyte, "short": 3 * megabyte},
+        )
+        self.assertEqual(report.downloads, {"example": 2, "short": 1})
+        self.assertEqual(report.browser_preloads, 1)
+        self.assertEqual(report.watch_copies, 1)
+
+    def test_zero_rss_duration_uses_the_fallback_threshold(self):
+        import weekly_report
+
+        feed = (b'<rss xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"><channel><item><title>Uno</title>'
+                b'<enclosure url="https://podcast.example.com/episodes/uno.mp3" length="9000000"/>'
+                b'<itunes:duration>0:00</itunes:duration></item></channel></rss>')
+        with patch.object(weekly_report, "FEED_URL", "https://example.com/feed"), \
+                patch.object(weekly_report, "EPISODE_RE", r"/([^/]+?)\.mp3"), \
+                patch.object(weekly_report.urllib.request, "urlopen", return_value=io.BytesIO(feed)):
+            _, thresholds, sizes = weekly_report.logpush_episode_metadata()
+        self.assertEqual(thresholds, {"uno": logpush_report.FALLBACK_MINIMUM_BYTES})
+        self.assertEqual(sizes, {"uno": 9000000})
+
     def test_report_explains_why_requests_did_not_qualify(self):
         import weekly_report
 

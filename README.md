@@ -103,7 +103,9 @@ token, install `boto3` and set `CFPS_LOGPUSH_S3_KEY_ID` to the token ID. Logpush
 NDJSON with RFC3339 timestamps under `CFPS_LOGPUSH_PREFIX/{DATE}/`. The reader uses batch metadata
 and response body bytes, and never saves IP addresses or user agents locally. The report shows observed
 requests, cache states, HTTP 206 responses, and a conservative download estimate based on individual
-deliveries of approximately one minute of audio and 24-hour deduplication. The first reporting window
+deliveries of approximately one minute of audio and 24-hour deduplication. Browser requests need 5 MB
+(or the whole file, if smaller) because web players preload audio that nobody plays, and Apple Watch
+copies (`atc/`) are left out. Episodes without an RSS duration use one minute at 256 kbps. The first reporting window
 may be incomplete, and the most recent batches may arrive after the reporting run.
 
 Set `CFPS_OP3_SHOW_UUID` to add a separate episode download table to the Logpush report. It reads
